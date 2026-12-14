@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="content-type" content="text/html; charset=UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Soccer Career</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #0B1220; height: 100%; overflow: hidden; }
+    canvas { display: block; margin: 0 auto; }
+    #loading {
+      position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      color: #CBD5E1; font-family: sans-serif; font-size: 18px; text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading">Loading Soccer Career&hellip;</div>
+  <script>
+    // The game's binary assets are stored base64-encoded (see sw.js);
+    // the service worker must be in control before the game starts
+    // loading, so the GWT bootstrap is injected only once it is.
+    var started = false;
+    function startGame() {
+      if (started) return;
+      started = true;
+      var s = document.createElement('script');
+      s.type = 'text/javascript';
+      s.src = 'soccercareer/soccercareer.nocache.js';
+      document.body.appendChild(s);
+    }
+    document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js').then(function () {
+        if (navigator.serviceWorker.controller) {
+          startGame();
+        } else {
+          navigator.serviceWorker.addEventListener('controllerchange', function () {
+            var reloaded = false;
+            try { reloaded = sessionStorage.getItem('sc-sw') === '1'; } catch (e) {}
+            if (!reloaded) {
+              try { sessionStorage.setItem('sc-sw', '1'); } catch (e) {}
+              location.reload();
+            } else {
+              startGame();
+            }
+          });
+          // Degraded fallback: if the worker never takes control,
+          // start anyway (asset loads may fail on this first visit;
+          // a refresh fixes it once the worker is active).
+          setTimeout(startGame, 10000);
+        }
+      }).catch(function () { startGame(); });
+    } else {
+      startGame();
+    }
+  </script>
+</body>
+</html>
