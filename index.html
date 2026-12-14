@@ -11,48 +11,150 @@
     #loading {
       position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
       color: #CBD5E1; font-family: sans-serif; font-size: 18px; text-align: center;
+      width: 84%; max-width: 420px; z-index: 10;
+    }
+    #load-bar {
+      margin: 16px auto 8px auto; width: 100%; height: 10px;
+      background: #1A2438; border-radius: 5px; overflow: hidden;
+    }
+    #load-fill { height: 100%; width: 0%; background: #38BDF8; transition: width 0.2s ease; }
+    #load-status { font-size: 14px; color: #94A3B8; min-height: 18px; }
+    #load-error { display: none; font-size: 15px; line-height: 1.5; }
+    #load-error b { color: #F8FAFC; }
+    #load-error ul { text-align: left; margin: 10px 0; padding-left: 20px; }
+    #load-reload {
+      margin-top: 12px; padding: 10px 22px; font-size: 16px; cursor: pointer;
+      background: #38BDF8; color: #000; border: none; border-radius: 6px;
     }
   </style>
 </head>
 <body>
-  <div id="loading">Loading Soccer Career&hellip;</div>
+  <div id="loading">
+    <div id="load-title">Loading Soccer Career&hellip;</div>
+    <div id="load-bar"><div id="load-fill"></div></div>
+    <div id="load-status">Starting&hellip;</div>
+    <div id="load-error">
+      <b>Soccer Career couldn&rsquo;t finish loading.</b>
+      <ul>
+        <li>Tap reload below &mdash; a first visit sometimes needs it.</li>
+        <li>In Brave, lower Shields for this site (tap the lion icon &rarr; Shields Down) &mdash; Shields can block the helper the game uses to load its art and 3D files.</li>
+        <li>Or open this page in Chrome or Safari instead.</li>
+      </ul>
+      <button id="load-reload" onclick="location.reload()">Reload</button>
+    </div>
+  </div>
   <script>
-    // The game's binary assets are stored base64-encoded (see sw.js);
-    // the service worker must be in control before the game starts
-    // loading, so the GWT bootstrap is injected only once it is.
-    var started = false;
+    // Loader state machine. The game's binary assets are stored
+    // base64-encoded and its 15 MB model in chunks (see sw.js); the
+    // service worker must be CONTROLLING this page before the game
+    // starts loading, or those files cannot be fetched at all.
+    // So: register the worker, wait until it controls the page,
+    // only then inject the GWT bootstrap. Every wait is bounded —
+    // a blocked or stalled worker ends in the error panel above,
+    // never in an infinite spinner.
+    var booted = false;       // game signalled "loading ended"
+    var overlayHidden = false;
+    var started = false;      // GWT bootstrap injected
+    var lastProgressAt = 0;   // last preloader progress timestamp
+    var failedFiles = 0;
+    var swDeadline = null, stallWatch = null;
+
+    function $(id) { return document.getElementById(id); }
+    function setStatus(text) { var el = $('load-status'); if (el) el.textContent = text; }
+
+    function showError() {
+      if (booted || overlayHidden) return;
+      clearTimeout(swDeadline);
+      if (stallWatch) { clearInterval(stallWatch); stallWatch = null; }
+      $('load-title').style.display = 'none';
+      $('load-bar').style.display = 'none';
+      $('load-status').style.display = 'none';
+      $('load-error').style.display = 'block';
+    }
+
+    function hideOverlay() {
+      if (overlayHidden) return;
+      overlayHidden = true;
+      clearTimeout(swDeadline);
+      if (stallWatch) { clearInterval(stallWatch); stallWatch = null; }
+      var el = $('loading');
+      if (el) el.style.display = 'none';
+    }
+
+    // ---- hooks called from the game (HtmlLauncher, via JSNI) ----
+    window.__scProgress = function (p) {
+      lastProgressAt = Date.now();
+      var pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+      $('load-fill').style.width = pct + '%';
+      setStatus('Downloading game files\u2026 ' + pct + '%' +
+        (failedFiles ? ' (' + failedFiles + ' file' + (failedFiles > 1 ? 's' : '') + ' failed)' : ''));
+    };
+    window.__scError = function (file) {
+      // A failed asset is skipped by the preloader and loading
+      // continues — except the manifest itself, without which
+      // nothing can load at all.
+      if (file === 'assets.txt') { showError(); return; }
+      failedFiles++;
+    };
+    window.__scReady = function () {
+      // Preload ended; the backend creates the canvas and starts
+      // the game immediately after this returns.
+      booted = true;
+      hideOverlay();
+    };
+    window.addEventListener('error', function () { if (!booted && started) showError(); });
+
     function startGame() {
       if (started) return;
       started = true;
+      lastProgressAt = Date.now();
+      setStatus('Downloading game files\u2026 0%');
       var s = document.createElement('script');
       s.type = 'text/javascript';
       s.src = 'soccercareer/soccercareer.nocache.js';
+      s.onerror = function () { showError(); };
       document.body.appendChild(s);
+      // Stall watchdog: progress events keep this quiet; 45 s
+      // without any progress (or 3 min overall) means the load is
+      // stuck — say so instead of spinning forever.
+      var startAt = Date.now();
+      stallWatch = setInterval(function () {
+        if (booted) { clearInterval(stallWatch); stallWatch = null; return; }
+        if (Date.now() - lastProgressAt > 45000 || Date.now() - startAt > 180000) showError();
+      }, 2000);
+      // Fallback hide: the canvas only exists once the backend has
+      // finished preloading and set the game up, so if one appears
+      // the game has booted even if the ready hook was missed.
+      var poll = setInterval(function () {
+        if (overlayHidden) { clearInterval(poll); return; }
+        if (document.getElementsByTagName('canvas').length > 0) {
+          booted = true;
+          hideOverlay();
+          clearInterval(poll);
+        }
+      }, 500);
     }
+
     document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-    if ('serviceWorker' in navigator) {
+
+    if (!('serviceWorker' in navigator)) {
+      // Without a service worker the encoded art/model files can
+      // never be served — don't start a load that cannot finish.
+      showError();
+    } else {
+      swDeadline = setTimeout(showError, 20000);
       navigator.serviceWorker.register('sw.js').then(function () {
         if (navigator.serviceWorker.controller) {
+          clearTimeout(swDeadline);
           startGame();
         } else {
+          setStatus('Preparing game files\u2026');
           navigator.serviceWorker.addEventListener('controllerchange', function () {
-            var reloaded = false;
-            try { reloaded = sessionStorage.getItem('sc-sw') === '1'; } catch (e) {}
-            if (!reloaded) {
-              try { sessionStorage.setItem('sc-sw', '1'); } catch (e) {}
-              location.reload();
-            } else {
-              startGame();
-            }
+            clearTimeout(swDeadline);
+            startGame();
           });
-          // Degraded fallback: if the worker never takes control,
-          // start anyway (asset loads may fail on this first visit;
-          // a refresh fixes it once the worker is active).
-          setTimeout(startGame, 10000);
         }
-      }).catch(function () { startGame(); });
-    } else {
-      startGame();
+      }).catch(function () { showError(); });
     }
   </script>
 </body>
