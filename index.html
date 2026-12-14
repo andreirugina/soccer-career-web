@@ -27,6 +27,418 @@
       background: #38BDF8; color: #000; border: none; border-radius: 6px;
     }
   </style>
+  <script>
+    // ==== SC-ASSET-BRIDGE-BEGIN ====
+    // In-page asset bridge — NO service worker.
+    //
+    // Why: the repo stores the game's binary assets as base64 TEXT
+    // (<name>.b64) and its 15 MB model as .part0..7 text chunks,
+    // because the publish channel only carries UTF-8 text. The first
+    // two web builds bridged that gap with a service worker; on real
+    // devices the worker proved unreliable (Brave stalled it, an
+    // in-app WebView never got the files through it). So the bridge
+    // now lives in this page, in front of the exact mechanisms the
+    // game uses — verified against the gdx-backend-gwt 1.12.1
+    // sources (preloader/AssetDownloader.java) and the compiled
+    // module output:
+    //
+    //   * Text and Binary assets, and the assets.txt manifest, are
+    //     fetched with XMLHttpRequest (GWT's wrapper instantiates
+    //     $wnd.XMLHttpRequest — this page's constructor). A patched
+    //     XMLHttpRequest below synthesizes binary responses from the
+    //     sibling .b64 file and the .g3dj response from its chunks;
+    //     every other request delegates to a real XHR untouched.
+    //   * Image assets additionally load through an <img> element
+    //     (AssetDownloader.loadImage probes via XHR, then sets
+    //     img.src). The src setter / setAttribute('src') are patched
+    //     (in this page AND in the GWT module iframe, whose realm
+    //     owns the `new Image` objects) to swap an asset URL for a
+    //     blob: URL decoded from its .b64 sibling.
+    (function () {
+      'use strict';
+      var OrigXHR = window.XMLHttpRequest;
+      var BIN_RE = /\.(png|bin|gif|jpe?g)$/i;
+      var G3DJ_RE = /\.g3dj$/i;
+      var G3DJ_PARTS = 8;
+      var MIME = {
+        png: 'image/png', gif: 'image/gif', jpg: 'image/jpeg',
+        jpeg: 'image/jpeg', bin: 'application/octet-stream'
+      };
+
+      function urlPath(url) {
+        try { return new URL(url, window.location.href).pathname; }
+        catch (e) { return String(url).split(/[?#]/)[0]; }
+      }
+      function extOf(url) {
+        var m = urlPath(url).match(/\.([a-z0-9]+)$/i);
+        return m ? m[1].toLowerCase() : '';
+      }
+      // 'binary' | 'g3dj' | null (null = not ours, delegate/ignore)
+      function classify(url) {
+        if (typeof url !== 'string') return null;
+        var p = urlPath(url);
+        if (/\.b64$/i.test(p) || /\.part\d+$/i.test(p)) return null;
+        if (G3DJ_RE.test(p)) return 'g3dj';
+        if (BIN_RE.test(p)) return 'binary';
+        return null;
+      }
+      function isImageAsset(url) {
+        if (!url || typeof url !== 'string') return false;
+        if (/^(data|blob):/i.test(url)) return false;
+        var p = urlPath(url);
+        return /\.(png|gif|jpe?g)$/i.test(p) && !/\.b64$/i.test(p);
+      }
+
+      function b64ToBuffer(text) {
+        var raw = atob(text.replace(/\s+/g, ''));
+        var bytes = new Uint8Array(raw.length);
+        for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        return bytes.buffer;
+      }
+
+      // GET a text file with a REAL XMLHttpRequest (never the patched
+      // one — no recursion). done(status, text|null).
+      function realGetText(url, onprogress, done) {
+        var x = new OrigXHR();
+        var finished = false;
+        function finish(status, text) {
+          if (finished) return;
+          finished = true;
+          done(status, text);
+        }
+        x.open('GET', url, true);
+        x.onreadystatechange = function () {
+          if (x.readyState === 4) finish(x.status, x.responseText);
+        };
+        x.onerror = function () { finish(0, null); };
+        if (onprogress) {
+          x.onprogress = function (e) { onprogress(e.loaded || 0); };
+        }
+        x.send(null);
+        return x;
+      }
+
+      // ---------------- fake XMLHttpRequest ----------------
+      // Implements exactly the surface GWT's XMLHttpRequest wrapper
+      // touches: open/send/abort/setRequestHeader, readyState,
+      // status, statusText, responseText, response, responseType,
+      // withCredentials, onreadystatechange, onprogress,
+      // getResponseHeader(s). Non-asset requests delegate 1:1 to a
+      // real XHR created at open() time.
+      function FakeXHR() {
+        this.readyState = 0;
+        this.status = 0;
+        this.statusText = '';
+        this.responseText = '';
+        this.response = null;
+        this.timeout = 0;
+        this.withCredentials = false;
+        this.onreadystatechange = null;
+        this.onprogress = null;
+        this.onerror = null;
+        this.onabort = null;
+        this.ontimeout = null;
+        this.onload = null;
+        this.onloadend = null;
+        this._responseType = '';
+        this._real = null;
+        this._mode = null;
+        this._url = null;
+        this._inner = null;
+        this._aborted = false;
+      }
+      FakeXHR.UNSENT = 0;
+      FakeXHR.OPENED = 1;
+      FakeXHR.HEADERS_RECEIVED = 2;
+      FakeXHR.LOADING = 3;
+      FakeXHR.DONE = 4;
+      FakeXHR.prototype.UNSENT = 0;
+      FakeXHR.prototype.OPENED = 1;
+      FakeXHR.prototype.HEADERS_RECEIVED = 2;
+      FakeXHR.prototype.LOADING = 3;
+      FakeXHR.prototype.DONE = 4;
+
+      Object.defineProperty(FakeXHR.prototype, 'responseType', {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return this._real ? this._real.responseType : this._responseType;
+        },
+        set: function (v) {
+          this._responseType = v;
+          if (this._real) {
+            try { this._real.responseType = v; } catch (e) {}
+          }
+        }
+      });
+
+      FakeXHR.prototype._fireReadyStateChange = function () {
+        if (this.onreadystatechange) this.onreadystatechange.call(this);
+      };
+
+      FakeXHR.prototype._finish = function (status, response, responseText) {
+        if (this._aborted) return;
+        this.status = status;
+        this.statusText = status === 200 ? 'OK' : (status === 404 ? 'Not Found' : '');
+        this.response = response;
+        this.responseText = responseText;
+        this.readyState = 4;
+        this._fireReadyStateChange();
+        if (this.onload) this.onload.call(this);
+        if (this.onloadend) this.onloadend.call(this);
+      };
+
+      FakeXHR.prototype.open = function (method, url, async, user, password) {
+        this._url = url;
+        this._aborted = false;
+        this._mode = (String(method).toUpperCase() === 'GET') ? classify(url) : null;
+        if (!this._mode) {
+          var self = this;
+          var real = new OrigXHR();
+          this._real = real;
+          real.onreadystatechange = function () {
+            self.readyState = real.readyState;
+            try { self.status = real.status; } catch (e) {}
+            try { self.statusText = real.statusText; } catch (e) {}
+            if (real.readyState >= 3) {
+              try { self.response = real.response; } catch (e) {}
+              try { self.responseText = real.responseText; } catch (e) {}
+            }
+            self._fireReadyStateChange();
+          };
+          real.onprogress = function (e) {
+            if (self.onprogress) self.onprogress.call(self, e);
+          };
+          real.onerror = function (e) {
+            if (self.onerror) self.onerror.call(self, e);
+          };
+          real.onabort = function (e) {
+            if (self.onabort) self.onabort.call(self, e);
+          };
+          real.ontimeout = function (e) {
+            if (self.ontimeout) self.ontimeout.call(self, e);
+          };
+          real.onloadend = function (e) {
+            if (self.onloadend) self.onloadend.call(self, e);
+          };
+          if (this._responseType) {
+            try { real.responseType = this._responseType; } catch (e) {}
+          }
+          real.open(method, url, async !== false, user, password);
+          this.readyState = real.readyState;
+        } else {
+          this.readyState = 1;
+          this._fireReadyStateChange();
+        }
+      };
+
+      FakeXHR.prototype.setRequestHeader = function (name, value) {
+        if (this._real) this._real.setRequestHeader(name, value);
+        // Asset requests need no headers.
+      };
+
+      FakeXHR.prototype.getResponseHeader = function (name) {
+        if (this._real) {
+          try { return this._real.getResponseHeader(name); } catch (e) { return null; }
+        }
+        return null;
+      };
+
+      FakeXHR.prototype.getAllResponseHeaders = function () {
+        if (this._real) {
+          try { return this._real.getAllResponseHeaders(); } catch (e) { return ''; }
+        }
+        return '';
+      };
+
+      FakeXHR.prototype.abort = function () {
+        this._aborted = true;
+        if (this._real) {
+          try { this._real.abort(); } catch (e) {}
+        }
+        if (this._inner) {
+          try { this._inner.abort(); } catch (e) {}
+        }
+      };
+
+      FakeXHR.prototype.send = function (body) {
+        var self = this;
+        if (this._real) {
+          try { this._real.withCredentials = this.withCredentials; } catch (e) {}
+          if (this.timeout) {
+            try { this._real.timeout = this.timeout; } catch (e) {}
+          }
+          this._real.send(body);
+          return;
+        }
+        if (this._mode === 'binary') {
+          this._inner = realGetText(this._url + '.b64', function (loaded) {
+            if (self.onprogress) {
+              try {
+                self.onprogress.call(self, {
+                  loaded: loaded, total: 0, lengthComputable: false
+                });
+              } catch (e) {}
+            }
+          }, function (status, text) {
+            if (status !== 200 || text == null) {
+              self._finish(status || 0, null, '');
+              return;
+            }
+            var buf;
+            try {
+              buf = b64ToBuffer(text);
+            } catch (e) {
+              self._finish(0, null, '');
+              return;
+            }
+            self._finish(200, buf, '');
+          });
+          return;
+        }
+        if (this._mode === 'g3dj') {
+          var parts = new Array(G3DJ_PARTS);
+          var remaining = G3DJ_PARTS;
+          var failStatus = 0;
+          for (var i = 0; i < G3DJ_PARTS; i++) {
+            (function (idx) {
+              realGetText(self._url + '.part' + idx, null, function (status, text) {
+                if (self._aborted) return;
+                if (status !== 200 || text == null) {
+                  if (!failStatus) failStatus = status || 404;
+                } else {
+                  parts[idx] = text;
+                }
+                if (--remaining === 0) {
+                  if (failStatus) self._finish(failStatus, null, '');
+                  else {
+                    var joined = parts.join('');
+                    self._finish(200, joined, joined);
+                  }
+                }
+              });
+            })(i);
+          }
+          return;
+        }
+        this._finish(0, null, '');
+      };
+
+      // ---------------- <img> interception ----------------
+      // On failure of the .b64 fetch, fall back to setting the
+      // original URL — the browser then 404s and fires the element's
+      // error event, which is exactly how the preloader expects a
+      // missing image to report itself.
+      function rewriteImgSrc(img, url, setReal, win) {
+        realGetText(url + '.b64', null, function (status, text) {
+          if (status !== 200 || text == null) {
+            setReal.call(img, url);
+            return;
+          }
+          var buf;
+          try {
+            buf = b64ToBuffer(text);
+          } catch (e) {
+            setReal.call(img, url);
+            return;
+          }
+          var blobUrl;
+          try {
+            var blob = new win.Blob([buf], {
+              type: MIME[extOf(url)] || 'application/octet-stream'
+            });
+            blobUrl = win.URL.createObjectURL(blob);
+          } catch (e) {
+            setReal.call(img, url);
+            return;
+          }
+          setReal.call(img, blobUrl);
+          var revoke = function () {
+            try { win.URL.revokeObjectURL(blobUrl); } catch (e) {}
+          };
+          img.addEventListener('load', revoke);
+          img.addEventListener('error', revoke);
+        });
+      }
+
+      var patchedRealms = [];
+      function patchRealm(win) {
+        if (!win) return;
+        var already = false;
+        try { already = !!win.__scBridgeRealm; } catch (e) { return; }
+        if (already || patchedRealms.indexOf(win) >= 0) return;
+        try { win.__scBridgeRealm = true; } catch (e) {}
+        patchedRealms.push(win);
+        try { win.XMLHttpRequest = FakeXHR; } catch (e) {}
+        try {
+          var proto = win.HTMLImageElement && win.HTMLImageElement.prototype;
+          if (proto && !proto.__scBridgePatched) {
+            proto.__scBridgePatched = true;
+            var desc = null;
+            var obj = proto;
+            while (obj && !desc) {
+              desc = Object.getOwnPropertyDescriptor(obj, 'src');
+              obj = Object.getPrototypeOf(obj);
+            }
+            if (desc && desc.set && desc.get) {
+              var realSet = desc.set;
+              var realGet = desc.get;
+              Object.defineProperty(proto, 'src', {
+                configurable: true,
+                enumerable: desc.enumerable,
+                get: realGet,
+                set: function (v) {
+                  if (isImageAsset(v)) rewriteImgSrc(this, v, realSet, win);
+                  else realSet.call(this, v);
+                }
+              });
+            }
+            var origSetAttribute = proto.setAttribute;
+            if (origSetAttribute) {
+              proto.setAttribute = function (name, value) {
+                if (name && String(name).toLowerCase() === 'src' && isImageAsset(value)) {
+                  var self = this;
+                  rewriteImgSrc(self, value, function (u) {
+                    origSetAttribute.call(self, 'src', u);
+                  }, win);
+                  return;
+                }
+                return origSetAttribute.call(this, name, value);
+              };
+            }
+          }
+        } catch (e) {}
+      }
+
+      // This page's realm first…
+      patchRealm(window);
+      // …then the GWT module iframe's realm, the moment it exists.
+      // (Its window can be re-created by the bootstrap, so keep
+      // re-checking — patchRealm is idempotent per realm.)
+      function patchAllFrames() {
+        var frames = document.getElementsByTagName('iframe');
+        for (var i = 0; i < frames.length; i++) {
+          try { patchRealm(frames[i].contentWindow); } catch (e) {}
+        }
+      }
+      try {
+        new MutationObserver(patchAllFrames)
+          .observe(document.documentElement, { childList: true, subtree: true });
+      } catch (e) {}
+      var frameWatch = setInterval(patchAllFrames, 100);
+      setTimeout(function () { clearInterval(frameWatch); }, 60000);
+
+      // Exposed for the headless test harness; unused by the game.
+      window.__scBridge = {
+        FakeXHR: FakeXHR,
+        classify: classify,
+        isImageAsset: isImageAsset,
+        b64ToBuffer: b64ToBuffer,
+        patchRealm: patchRealm
+      };
+    })();
+    // ==== SC-ASSET-BRIDGE-END ====
+  </script>
 </head>
 <body>
   <div id="loading">
@@ -37,34 +449,38 @@
       <b>Soccer Career couldn&rsquo;t finish loading.</b>
       <ul>
         <li>Tap reload below &mdash; a first visit sometimes needs it.</li>
-        <li>In Brave, lower Shields for this site (tap the lion icon &rarr; Shields Down) &mdash; Shields can block the helper the game uses to load its art and 3D files.</li>
+        <li>In Brave, lower Shields for this site (tap the lion icon &rarr; Shields Down) &mdash; Shields can block the game&rsquo;s files.</li>
         <li>Or open this page in Chrome or Safari instead.</li>
       </ul>
       <button id="load-reload" onclick="location.reload()">Reload</button>
     </div>
   </div>
   <script>
-    // Loader state machine. The game's binary assets are stored
-    // base64-encoded and its 15 MB model in chunks (see sw.js); the
-    // service worker must be CONTROLLING this page before the game
-    // starts loading, or those files cannot be fetched at all.
-    // So: register the worker, wait until it controls the page,
-    // only then inject the GWT bootstrap. Every wait is bounded —
-    // a blocked or stalled worker ends in the error panel above,
-    // never in an infinite spinner.
+    // Loader state machine. All asset traffic is bridged in-page
+    // (see the asset bridge in <head>) — there is NO service worker
+    // in the load path anymore. Any worker an earlier build of this
+    // page registered is unregistered on sight, and the game starts
+    // immediately.
+    //
+    // Overlay truth: the overlay hides ONLY when the game itself
+    // signals that preloading ended (window.__scReady, called from
+    // HtmlLauncher's preloader callback). There is deliberately no
+    // canvas/iframe-appearance fallback — that heuristic once hid
+    // the overlay over a game that had silently stalled. If ready
+    // never comes, the watchdog puts the error panel up instead:
+    // a blank black page is not a possible end state.
     var booted = false;       // game signalled "loading ended"
     var overlayHidden = false;
     var started = false;      // GWT bootstrap injected
     var lastProgressAt = 0;   // last preloader progress timestamp
     var failedFiles = 0;
-    var swDeadline = null, stallWatch = null;
+    var stallWatch = null;
 
     function $(id) { return document.getElementById(id); }
     function setStatus(text) { var el = $('load-status'); if (el) el.textContent = text; }
 
     function showError() {
       if (booted || overlayHidden) return;
-      clearTimeout(swDeadline);
       if (stallWatch) { clearInterval(stallWatch); stallWatch = null; }
       $('load-title').style.display = 'none';
       $('load-bar').style.display = 'none';
@@ -75,7 +491,6 @@
     function hideOverlay() {
       if (overlayHidden) return;
       overlayHidden = true;
-      clearTimeout(swDeadline);
       if (stallWatch) { clearInterval(stallWatch); stallWatch = null; }
       var el = $('loading');
       if (el) el.style.display = 'none';
@@ -98,11 +513,23 @@
     };
     window.__scReady = function () {
       // Preload ended; the backend creates the canvas and starts
-      // the game immediately after this returns.
+      // the game immediately after this returns. This is the ONLY
+      // signal that may hide the overlay.
       booted = true;
       hideOverlay();
     };
     window.addEventListener('error', function () { if (!booted && started) showError(); });
+
+    // Retire any service worker registered by an earlier build of
+    // this page (getRegistration() with no argument resolves to the
+    // registration that covers this page's URL — exactly ours).
+    if ('serviceWorker' in navigator) {
+      try {
+        navigator.serviceWorker.getRegistration().then(function (reg) {
+          if (reg) reg.unregister();
+        }).catch(function () {});
+      } catch (e) {}
+    }
 
     function startGame() {
       if (started) return;
@@ -122,40 +549,11 @@
         if (booted) { clearInterval(stallWatch); stallWatch = null; return; }
         if (Date.now() - lastProgressAt > 45000 || Date.now() - startAt > 180000) showError();
       }, 2000);
-      // Fallback hide: the canvas only exists once the backend has
-      // finished preloading and set the game up, so if one appears
-      // the game has booted even if the ready hook was missed.
-      var poll = setInterval(function () {
-        if (overlayHidden) { clearInterval(poll); return; }
-        if (document.getElementsByTagName('canvas').length > 0) {
-          booted = true;
-          hideOverlay();
-          clearInterval(poll);
-        }
-      }, 500);
     }
 
     document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
-    if (!('serviceWorker' in navigator)) {
-      // Without a service worker the encoded art/model files can
-      // never be served — don't start a load that cannot finish.
-      showError();
-    } else {
-      swDeadline = setTimeout(showError, 20000);
-      navigator.serviceWorker.register('sw.js').then(function () {
-        if (navigator.serviceWorker.controller) {
-          clearTimeout(swDeadline);
-          startGame();
-        } else {
-          setStatus('Preparing game files\u2026');
-          navigator.serviceWorker.addEventListener('controllerchange', function () {
-            clearTimeout(swDeadline);
-            startGame();
-          });
-        }
-      }).catch(function () { showError(); });
-    }
+    startGame();
   </script>
 </body>
 </html>
